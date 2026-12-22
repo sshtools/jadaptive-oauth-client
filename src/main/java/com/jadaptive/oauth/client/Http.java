@@ -10,6 +10,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublisher;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
+import javax.net.ssl.SSLParameters;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -82,9 +83,15 @@ public final class Http {
 
 		public Builder withDefaultClient(CertManager certManager) {
 			return withClient(() -> {
-		        var bldr =  HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1);
-		        bldr.sslContext(certManager.getSSLContext()).sslParameters(certManager.getSSLParameters());
-		        return bldr.connectTimeout(Duration.ofSeconds(15)).followRedirects(HttpClient.Redirect.NORMAL).build();
+				SSLParameters parameters = certManager.getSSLParameters();
+				if (parameters == null) {
+					parameters = new SSLParameters();
+				}
+				parameters.setEndpointIdentificationAlgorithm("HTTPS");
+
+				var bldr = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1);
+				bldr.sslContext(certManager.getSSLContext()).sslParameters(parameters);
+				return bldr.connectTimeout(Duration.ofSeconds(15)).followRedirects(HttpClient.Redirect.NORMAL).build();
 			});
 		}
 

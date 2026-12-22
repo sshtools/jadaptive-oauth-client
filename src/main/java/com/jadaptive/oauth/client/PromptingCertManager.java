@@ -3,31 +3,32 @@ package com.jadaptive.oauth.client;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.security.MessageDigest;
-import java.security.Security;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
 import java.text.MessageFormat;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
 import java.util.ResourceBundle;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.naming.InvalidNameException;
 import javax.naming.ldap.LdapName;
 import javax.naming.ldap.Rdn;
-import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 public abstract class PromptingCertManager implements CertManager {
 	
@@ -44,6 +45,7 @@ public abstract class PromptingCertManager implements CertManager {
 	private SSLContext sslContext;
 	private SSLParameters sslParameters;
 	private final boolean strictSSL;
+	private final X509TrustManager pkixTrustManager;
 
 	protected final ResourceBundle bundle;
 
@@ -54,8 +56,23 @@ public abstract class PromptingCertManager implements CertManager {
 	public PromptingCertManager(ResourceBundle bundle, boolean strictSSL) {
 		this.bundle = bundle;
 		this.strictSSL = strictSSL;
-		
+		this.pkixTrustManager = createPkixTrustManager();
 		installCertificateVerifier();
+	}
+
+	private static X509TrustManager createPkixTrustManager() {
+		try {
+			TrustManagerFactory factory = TrustManagerFactory.getInstance("PKIX");
+			factory.init((KeyStore) null);
+			for (TrustManager trustManager : factory.getTrustManagers()) {
+				if (trustManager instanceof X509TrustManager x509TrustManager) {
+					return x509TrustManager;
+				}
+			}
+			throw new IllegalStateException("No X509 trust manager is available for PKIX.");
+		} catch (GeneralSecurityException e) {
+			throw new IllegalStateException("Could not initialise PKIX trust manager.", e);
+		}
 	}
 
 	@Override
@@ -72,60 +89,111 @@ public abstract class PromptingCertManager implements CertManager {
 		if (!isStrictSSL()) {
 			return;
 		}
+		if (chain == null || chain.length == 0) {
+			throw new CertificateException("The server did not provide a certificate chain.");
+		}
 
-		List<String> chainSubjectDN = new ArrayList<>();
-		for (X509Certificate c : chain) {
+		X509Certificate leaf = chain[0];
+		String leafKey = hash(leaf.getPublicKey().getEncoded());
+		if (isAccepted(leafKey)) {
+			log.log(Level.DEBUG, "Accepting server certificate because its key was previously accepted.");
+			return;
+		}
+
+		CertificateException validityFailure = null;
+		X509Certificate invalidCertificate = null;
+		for (X509Certificate certificate : chain) {
 			try {
-				if (log.isLoggable(Level.DEBUG))
-					log.log(Level.DEBUG, "Validating: {}", c);
-				chainSubjectDN.add(c.getSubjectX500Principal().toString());
-				c.checkValidity();
-			} catch (CertificateExpiredException | CertificateNotYetValidException ce) {
-				/* Already been accepted? */
-				String encodedKey = hash(c.getPublicKey().getEncoded());
-				if (isAccepted(encodedKey)) {
-					log.log(Level.DEBUG, "Accepting server certificate, it has previously been accepted.");
-					return;
+				if (log.isLoggable(Level.DEBUG)) {
+					log.log(Level.DEBUG, "Validating: {}", certificate);
 				}
-				String title = bundle
-						.getString(ce instanceof CertificateExpiredException ? "certificate.certificateExpired.title"
-								: "certificate.certificateNotYetValid.title");
-				String content = bundle
-						.getString(ce instanceof CertificateExpiredException ? "certificate.certificateExpired.content"
-								: "certificate.certificateNotYetValid.content");
-				
-				if (isToolkitThread()) {
-					boolean ok = promptForCertificate(PromptType.WARNING, title, content, encodedKey,
-							c.getSubjectX500Principal().toString(), ce.getMessage());
-					if (ok) {
-						accept(encodedKey);
-					} else
-						reject(encodedKey);
-						throw ce;
-				} else {
-					AtomicBoolean res = new AtomicBoolean();
-					Semaphore sem = new Semaphore(1);
-					try {
-						sem.acquire();
-						runOnToolkitThread(() -> {
-							res.set(promptForCertificate(PromptType.WARNING, title, content, encodedKey,
-									c.getSubjectX500Principal().toString(), ce.getMessage()));
-							sem.release();
-						});
-						sem.acquire();
-						sem.release();
-						boolean ok = res.get();
-						if (ok) {
-							accept(encodedKey);
-						}
-						return;
-					} catch (InterruptedException ie) {
-						throw ce;
-					}
-				}
-
+				certificate.checkValidity();
+			} catch (CertificateExpiredException | CertificateNotYetValidException e) {
+				validityFailure = e;
+				invalidCertificate = certificate;
+				break;
 			}
 		}
+
+		try {
+			pkixTrustManager.checkServerTrusted(chain, authType);
+			if (validityFailure != null) {
+				throw validityFailure;
+			}
+			return;
+		} catch (CertificateException trustFailure) {
+			CertificateException failure = validityFailure == null ? trustFailure : validityFailure;
+			X509Certificate certificate = invalidCertificate == null ? leaf : invalidCertificate;
+			String encodedKey = hash(certificate.getPublicKey().getEncoded());
+			if (isAccepted(encodedKey)) {
+				log.log(Level.DEBUG, "Accepting server certificate because its key was previously accepted.");
+				return;
+			}
+
+			String title;
+			String content;
+			if (failure instanceof CertificateExpiredException) {
+				title = bundleString("certificate.certificateExpired.title", "Expired certificate");
+				content = bundleString("certificate.certificateExpired.content", "The server certificate for {0} has expired: {1}");
+			} else if (failure instanceof CertificateNotYetValidException) {
+				title = bundleString("certificate.certificateNotYetValid.title", "Certificate is not yet valid");
+				content = bundleString("certificate.certificateNotYetValid.content", "The server certificate for {0} is not yet valid: {1}");
+			} else {
+				title = bundleString("certificate.invalidCertificate.title", "Invalid certificate");
+				content = bundleString("certificate.invalidCertificate.content", "The server certificate for {0} could not be verified: {1}");
+			}
+
+			boolean accepted = prompt(failure, title, content, encodedKey,
+					certificate.getSubjectX500Principal().toString());
+			if (accepted) {
+				accept(encodedKey);
+				return;
+			}
+			reject(encodedKey);
+			throw failure;
+		}
+	}
+
+	private boolean prompt(CertificateException failure, String title, String content, String encodedKey,
+			String hostname) throws CertificateException {
+		if (isToolkitThread()) {
+			return promptForCertificate(PromptType.WARNING, title, content, encodedKey, hostname,
+					failure.getMessage());
+		}
+
+		AtomicBoolean result = new AtomicBoolean(false);
+		AtomicReference<RuntimeException> runtimeFailure = new AtomicReference<>();
+		AtomicReference<Error> errorFailure = new AtomicReference<>();
+		Semaphore semaphore = new Semaphore(0);
+		try {
+			runOnToolkitThread(() -> {
+				try {
+					result.set(promptForCertificate(PromptType.WARNING, title, content, encodedKey, hostname,
+							failure.getMessage()));
+				} catch (RuntimeException e) {
+					runtimeFailure.set(e);
+				} catch (Error e) {
+					errorFailure.set(e);
+				} finally {
+					semaphore.release();
+				}
+			});
+			semaphore.acquire();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw failure;
+		}
+		if (errorFailure.get() != null) {
+			throw errorFailure.get();
+		}
+		if (runtimeFailure.get() != null) {
+			throw runtimeFailure.get();
+		}
+		return result.get();
+	}
+
+	private String bundleString(String key, String fallback) {
+		return bundle == null || !bundle.containsKey(key) ? fallback : bundle.getString(key);
 	}
 
 	public abstract boolean isAccepted(String encodedKey);
@@ -135,27 +203,18 @@ public abstract class PromptingCertManager implements CertManager {
 	public abstract void reject(String encodedKey);
 
 	private void installCertificateVerifier() {
-
 		if (!isStrictSSL()) {
 			untrustedCertWarning();
 		}
 
-		Security.insertProviderAt(new ClientTrustProvider(this), 1);
-		Security.setProperty("ssl.TrustManagerFactory.algorithm", ClientTrustProvider.TRUST_PROVIDER_ALG);
-
 		try {
-			sslContext = SSLContext.getInstance("SSL");
+			sslContext = SSLContext.getInstance("TLS");
 			sslContext.init(null, new TrustManager[] { this }, new java.security.SecureRandom());
 			sslParameters = sslContext.getDefaultSSLParameters();
-			sslParameters.setEndpointIdentificationAlgorithm(null);
-			HttpsURLConnection.setDefaultSSLSocketFactory(sslContext.getSocketFactory());
-			SSLContext.setDefault(sslContext);
+			sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
 		} catch (GeneralSecurityException e) {
 			throw new IllegalStateException("Could not initialise SSL.", e);
 		}
-
-		// Install the all-trusting host verifier
-		HttpsURLConnection.setDefaultHostnameVerifier(this);
 	}
 
 	@Override
@@ -165,8 +224,7 @@ public abstract class PromptingCertManager implements CertManager {
 
 	@Override
 	public X509Certificate[] getAcceptedIssuers() {
-		X509Certificate[] NO_CERTS = new X509Certificate[0];
-		return NO_CERTS;
+		return pkixTrustManager.getAcceptedIssuers();
 	}
 	
 	@Override
@@ -195,40 +253,56 @@ public abstract class PromptingCertManager implements CertManager {
 			verifyHostname(session);
 			return true;
 		} catch (SSLPeerUnverifiedException sslpue) {
+			String title = bundleString("certificate.invalidCertificate.title", "Invalid certificate");
+			String content = bundleString("certificate.invalidCertificate.content",
+					"The server certificate for {0} could not be verified: {1}");
 			if (isToolkitThread()) {
-				boolean ok = promptForCertificate(PromptType.WARNING,
-						bundle.getString("certificate.invalidCertificate.title"),
-						bundle.getString("certificate.invalidCertificate.content"), encodedKey, hostname,
+				boolean ok = promptForCertificate(PromptType.WARNING, title, content, encodedKey, hostname,
 						sslpue.getMessage());
 				if (ok) {
 					accept(encodedKey);
-				}
-				else
+				} else {
 					reject(encodedKey);
-				return ok;
-			} else {
-				AtomicBoolean res = new AtomicBoolean();
-				Semaphore sem = new Semaphore(1);
-				try {
-					sem.acquire();
-					runOnToolkitThread(() -> {
-						res.set(promptForCertificate(PromptType.WARNING,
-								bundle.getString("certificate.invalidCertificate.title"),
-								bundle.getString("certificate.invalidCertificate.content"), encodedKey,
-								hostname, sslpue.getMessage()));
-						sem.release();
-					});
-					sem.acquire();
-					sem.release();
-					boolean ok = res.get();
-					if (ok) {
-						accept(encodedKey);
-					}
-					return ok;
-				} catch (InterruptedException ie) {
-					return false;
 				}
+				return ok;
 			}
+
+			AtomicBoolean result = new AtomicBoolean(false);
+			AtomicReference<RuntimeException> runtimeFailure = new AtomicReference<>();
+			AtomicReference<Error> errorFailure = new AtomicReference<>();
+			Semaphore semaphore = new Semaphore(0);
+			try {
+				runOnToolkitThread(() -> {
+					try {
+						result.set(promptForCertificate(PromptType.WARNING, title, content, encodedKey, hostname,
+								sslpue.getMessage()));
+					} catch (RuntimeException e) {
+						runtimeFailure.set(e);
+					} catch (Error e) {
+						errorFailure.set(e);
+					} finally {
+						semaphore.release();
+					}
+				});
+				semaphore.acquire();
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				reject(encodedKey);
+				return false;
+			}
+			if (errorFailure.get() != null) {
+				throw errorFailure.get();
+			}
+			if (runtimeFailure.get() != null) {
+				throw runtimeFailure.get();
+			}
+			boolean ok = result.get();
+			if (ok) {
+				accept(encodedKey);
+			} else {
+				reject(encodedKey);
+			}
+			return ok;
 		}
 	}
 
@@ -310,35 +384,17 @@ public abstract class PromptingCertManager implements CertManager {
 		if (hostname.equalsIgnoreCase(certificateName)) {
 			return true;
 		}
-		/*
-		 * Looking for wildcards, only on the left-most label.
-		 */
-		String[] certificateNameLabels = certificateName.split(".");
-		String[] hostnameLabels = certificateName.split(".");
+		String[] certificateNameLabels = certificateName.split("\\.");
+		String[] hostnameLabels = hostname.split("\\.");
 		if (certificateNameLabels.length != hostnameLabels.length) {
 			return false;
 		}
-		/*
-		 * TODO: It could also be useful to check whether there is a minimum number of
-		 * labels in the name, to protect against CAs that would issue wildcard
-		 * certificates too loosely (e.g. *.com).
-		 */
-		/*
-		 * We check that whatever is not in the first label matches exactly.
-		 */
 		for (int i = 1; i < certificateNameLabels.length; i++) {
 			if (!hostnameLabels[i].equalsIgnoreCase(certificateNameLabels[i])) {
 				return false;
 			}
 		}
-		/*
-		 * We allow for a wildcard in the first label.
-		 */
-		if (certificateNameLabels.length > 0 && "*".equals(certificateNameLabels[0])) {
-			// TODO match wildcard that are only part of the label.
-			return true;
-		}
-		return false;
+		return certificateNameLabels.length > 1 && "*".equals(certificateNameLabels[0]);
 	}
 
 	public String getCommonName(X509Certificate cert) {
